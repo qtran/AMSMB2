@@ -6,6 +6,9 @@
 //  Copyright © 2018 Mousavian. Distributed under MIT license.
 //  All rights reserved.
 //
+//  Modified 2026-12-16: a process-wide lock around creating and freeing
+//  libsmb2 contexts (see `SMB2Client.contextListLock`).
+//
 
 import Foundation
 import SMB2
@@ -16,7 +19,19 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
     private var _context_lock = NSRecursiveLock()
     var timeout: TimeInterval
 
+    /// libsmb2 keeps every context in one process-wide list (`active_contexts` in init.c) that
+    /// `smb2_init_context()` and `smb2_destroy_context()` change without a lock, and its removal
+    /// walks the list through the global head itself. Contexts of different clients are created
+    /// and freed on different threads, so a concurrent change broke the list (a crash on a NULL
+    /// `next` or an endless loop in `smb2_destroy_context`). Every create and free holds this
+    /// lock. It is a leaf: nothing that runs while it is held takes another lock.
+    /// When updating AMSMB2: any new caller of the list's readers (`smb2_context_active`,
+    /// `smb2_active_contexts`, e.g. `isActive` on master) must hold this lock as well.
+    static let contextListLock = NSLock()
+
     init(timeout: TimeInterval) throws {
+        Self.contextListLock.lock()
+        defer { Self.contextListLock.unlock() }
         self.context = try smb2_init_context().unwrap()
         self.timeout = timeout
     }
@@ -27,6 +42,8 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
         }
         try? withThreadSafeContext { context in
             self.context = nil
+            Self.contextListLock.lock()
+            defer { Self.contextListLock.unlock() }
             smb2_destroy_context(context)
         }
     }
@@ -209,7 +226,11 @@ extension SMB2Client {
     func service(revents: Int32) throws {
         let result = smb2_service(context, revents)
         if result < 0 {
-            smb2_destroy_context(context)
+            do {
+                Self.contextListLock.lock()
+                defer { Self.contextListLock.unlock() }
+                smb2_destroy_context(context)
+            }
             context = nil
             try POSIXError.throwIfError(result, description: error)
         }

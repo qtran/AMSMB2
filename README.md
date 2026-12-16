@@ -91,6 +91,16 @@ class SMBClient: @unchecked Sendable {
 
 ```
 
+## Changes in this fork
+
+This fork is AMSMB2 4.0.3 with one change (2026-12-16):
+
+- libsmb2 keeps all contexts in one process-wide list that `smb2_init_context()` and
+  `smb2_destroy_context()` change without synchronization. Contexts of different clients created or
+  freed at the same time on different threads could corrupt that list (a crash or an endless loop in
+  `smb2_destroy_context`). `SMB2Client` now holds one process-wide lock around creating and freeing
+  contexts (`AMSMB2/Context.swift`). libsmb2 itself is unchanged.
+
 ## License
 
 While source code shipped with project is MIT licensed, but it has static link to `libsmb2` which is `LGPL v2.1`, consequently the whole project becomes `LGPL v2.1`.
