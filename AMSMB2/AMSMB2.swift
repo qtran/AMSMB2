@@ -6,6 +6,8 @@
 //  Copyright © 2018 Mousavian. Distributed under MIT license.
 //  All rights reserved.
 //
+//  Modified 2026-12-22: `allowsGuestSession`.
+//
 
 import Foundation
 #if !canImport(Darwin)
@@ -51,6 +53,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             client?.timeout = newValue
         }
     }
+
+    /// Allows a session the server established as guest or anonymous to connect to a share over
+    /// SMB 3.1.1 without a signature. Such a session has no signing key both sides share, so a server
+    /// may reject the signature that is sent by default. Default value is `false`.
+    ///
+    /// Set it before connecting, not while a connection is being established; it takes effect with
+    /// the next connection. Signing that the server requires is not affected.
+    ///
+    /// - Important: A guest session is not protected against tampering. Only set this when a guest
+    ///   login is intended, never together with a real password.
+    open var allowsGuestSession = false
 
     override public var debugDescription: String {
         var result = ""
@@ -162,6 +175,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         self._password =
             aDecoder.decodeObject(of: NSString.self, forKey: CodingKeys.password.stringValue) as String? ?? ""
         self._timeout = aDecoder.decodeDouble(forKey: CodingKeys.timeout.stringValue)
+        self.allowsGuestSession = aDecoder.decodeBool(forKey: CodingKeys.allowsGuestSession.stringValue)
         super.init()
     }
 
@@ -172,6 +186,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         aCoder.encode(_user, forKey: CodingKeys.user.stringValue)
         aCoder.encode(_password, forKey: CodingKeys.password.stringValue)
         aCoder.encode(timeout, forKey: CodingKeys.timeout.stringValue)
+        aCoder.encode(allowsGuestSession, forKey: CodingKeys.allowsGuestSession.stringValue)
     }
 
     public static var supportsSecureCoding: Bool {
@@ -181,6 +196,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     enum CodingKeys: String, CodingKey {
         case url, domain, workstation
         case user, password, timeout
+        case allowsGuestSession
     }
 
     public required init(from decoder: any Decoder) throws {
@@ -202,6 +218,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         self._user = try container.decodeIfPresent(String.self, forKey: .user) ?? ""
         self._password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
         self._timeout = try container.decodeIfPresent(TimeInterval.self, forKey: .timeout) ?? 60
+        self.allowsGuestSession = try container.decodeIfPresent(Bool.self, forKey: .allowsGuestSession) ?? false
         super.init()
     }
 
@@ -213,6 +230,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         try container.encode(_user, forKey: .user)
         try container.encode(_password, forKey: .password)
         try container.encode(timeout, forKey: .timeout)
+        try container.encode(allowsGuestSession, forKey: .allowsGuestSession)
     }
 
     open func copy(with _: NSZone? = nil) -> Any {
@@ -222,6 +240,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         )!
         new._workstation = _workstation
         new.timeout = timeout
+        new.allowsGuestSession = allowsGuestSession
         return new
     }
 
@@ -1423,6 +1442,7 @@ extension SMB2Manager {
         client.securityMode = [.enabled]
         client.authentication = .ntlmSsp
         client.seal = encrypted
+        client.setAllowsUnsignedGuest(allowsGuestSession)
 
         client.domain = _domain
         client.workstation = _workstation

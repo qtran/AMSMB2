@@ -91,6 +91,32 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(smb.url, smbCopy.url)
     }
 
+    func testAllowsGuestSessionIsOffByDefaultAndSurvivesCopyAndCoding() throws {
+        let url = URL(string: "smb://192.168.1.1/share")!
+        let smb = try XCTUnwrap(SMB2Manager(url: url, credential: nil))
+        XCTAssertFalse(smb.allowsGuestSession)
+        let encodedBefore = try JSONEncoder().encode(smb)
+
+        for allowed in [true, false] {
+            smb.allowsGuestSession = allowed
+            let copy = try XCTUnwrap(smb.copy() as? SMB2Manager)
+            XCTAssertEqual(copy.allowsGuestSession, allowed)
+            let decoded = try JSONDecoder().decode(SMB2Manager.self, from: JSONEncoder().encode(smb))
+            XCTAssertEqual(decoded.allowsGuestSession, allowed)
+            let archive = try NSKeyedArchiver.archivedData(withRootObject: smb, requiringSecureCoding: true)
+            let unarchived = try NSKeyedUnarchiver.unarchivedObject(ofClass: SMB2Manager.self, from: archive)
+            XCTAssertEqual(unarchived?.allowsGuestSession, allowed)
+        }
+
+        // Data stored before the property existed: off.
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedBefore) as? [String: Any])
+        old["allowsGuestSession"] = nil
+        let restored = try JSONDecoder().decode(
+            SMB2Manager.self, from: JSONSerialization.data(withJSONObject: old)
+        )
+        XCTAssertFalse(restored.allowsGuestSession)
+    }
+
     // Change server address and testing share
     lazy var server: URL = .init(string: ProcessInfo.processInfo.environment["SMB_SERVER"]!)!
 

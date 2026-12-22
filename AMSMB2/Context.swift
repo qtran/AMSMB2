@@ -8,6 +8,7 @@
 //
 //  Modified 2026-12-16: a process-wide lock around creating and freeing
 //  libsmb2 contexts (see `SMB2Client.contextListLock`).
+//  Modified 2026-12-22: `setAllowsUnsignedGuest`.
 //
 
 import Foundation
@@ -146,6 +147,12 @@ extension SMB2Client {
             try? withThreadSafeContext { context in
                 smb2_set_seal(context, newValue ? 1 : 0)
             }
+        }
+    }
+
+    func setAllowsUnsignedGuest(_ allowed: Bool) {
+        try? withThreadSafeContext { context in
+            smb2_set_allow_unsigned_guest(context, allowed ? 1 : 0)
         }
     }
 

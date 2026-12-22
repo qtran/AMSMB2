@@ -93,13 +93,20 @@ class SMBClient: @unchecked Sendable {
 
 ## Changes in this fork
 
-This fork is AMSMB2 4.0.3 with one change (2026-12-16):
+This fork is AMSMB2 4.0.3 with these changes:
 
-- libsmb2 keeps all contexts in one process-wide list that `smb2_init_context()` and
+- 2026-12-16: libsmb2 keeps all contexts in one process-wide list that `smb2_init_context()` and
   `smb2_destroy_context()` change without synchronization. Contexts of different clients created or
   freed at the same time on different threads could corrupt that list (a crash or an endless loop in
   `smb2_destroy_context`). `SMB2Client` now holds one process-wide lock around creating and freeing
-  contexts (`AMSMB2/Context.swift`). libsmb2 itself is unchanged.
+  contexts (`AMSMB2/Context.swift`).
+- 2026-12-22: `SMB2Manager.allowsGuestSession` (off by default) lets a guest or anonymous session
+  connect to a share over SMB 3.1.1. libsmb2 signs that request in every session, but a guest session
+  has no signing key both sides share, so Samba rejects it. The submodule points to
+  [a fork of libsmb2](https://github.com/qtran/libsmb2) (branch `patched/aff9fa6`), which is the commit
+  AMSMB2 4.0.3 uses plus the option `smb2_set_allow_unsigned_guest()`.
+  **Important:** a guest session is not protected against tampering. Only set this when a guest login
+  is intended, never together with a real password, and set it before connecting.
 
 ## License
 
