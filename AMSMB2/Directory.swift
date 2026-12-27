@@ -6,76 +6,37 @@
 //  Copyright © 2018 Mousavian. Distributed under MIT license.
 //  All rights reserved.
 //
+//  Modified 2026-12-28: the entries are copied while the listing is received.
+//
 
 import Foundation
 import SMB2
 
-typealias smb2dirPointer = UnsafeMutablePointer<smb2dir>?
+struct SMB2DirectoryEntry {
+    let name: String
+    let st: smb2_stat_64
+}
 
-/// - Note: This class is NOT thread-safe.
-final class SMB2Directory: Collection {
-    private let path: String
-    private let client: SMB2Client
-    private var handle: smb2dirPointer
-
-    init(_ path: String, on client: SMB2Client) throws {
-        self.path = path
-        let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) { context, cbPtr -> Int32 in
+extension SMB2Client {
+    /// All entries of the folder. They are copied, names included, before the context can be freed:
+    /// it owns libsmb2's list of them.
+    func directoryEntries(_ path: String) throws -> [SMB2DirectoryEntry] {
+        try async_await(dataHandler: [SMB2DirectoryEntry].init) { context, cbPtr -> Int32 in
             smb2_opendir_async(context, path, SMB2Client.generic_handler, cbPtr)
+        }.data
+    }
+}
+
+extension Array where Element == SMB2DirectoryEntry {
+    /// The reply of `smb2_opendir_async`; closes the directory.
+    init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
+        let directory = try OpaquePointer(dataPtr.unwrap())
+        self = []
+        try client.withThreadSafeContext { context in
+            defer { smb2_closedir(context, .init(directory)) }
+            while let entry = smb2_readdir(context, .init(directory)) {
+                append(.init(name: String(cString: entry.pointee.name), st: entry.pointee.st))
+            }
         }
-        
-        self.client = client
-        self.handle = .init(handle)
-    }
-
-    deinit {
-        try? client.withThreadSafeContext { context in
-            smb2_closedir(context, handle)
-        }
-    }
-    
-    func makeIterator() -> AnyIterator<smb2dirent> {
-        let context = client.context
-        smb2_rewinddir(context, handle)
-        return AnyIterator { [handle] in
-            smb2_readdir(context, handle)?.pointee
-        }
-    }
-
-    var startIndex: Int {
-        0
-    }
-
-    var endIndex: Int {
-        count
-    }
-
-    var count: Int {
-        let context = client.context
-        let currentPos = smb2_telldir(context, handle)
-        defer {
-            smb2_seekdir(context, handle, currentPos)
-        }
-
-        smb2_rewinddir(context, handle)
-        var result = 0
-        while smb2_readdir(context, handle) != nil {
-            result += 1
-        }
-        return result
-    }
-
-    subscript(_: Int) -> smb2dirent {
-        let context = client.context
-        let currentPos = smb2_telldir(context, handle)
-        smb2_seekdir(context, handle, 0)
-        defer {
-            smb2_seekdir(context, handle, currentPos)
-        }
-        return smb2_readdir(context, handle).pointee
-    }
-
-    func index(after index: Int) -> Int {
-        index + 1
     }
 }

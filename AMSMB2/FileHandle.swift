@@ -6,6 +6,9 @@
 //  Copyright © 2018 Mousavian. Distributed under MIT license.
 //  All rights reserved.
 //
+//  Modified 2026-12-28: handles are only used while their context is there, and
+//  the size queries throw without one.
+//
 
 import Foundation
 import SMB2
@@ -94,7 +97,9 @@ final class SMB2FileHandle: @unchecked Sendable {
     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
         self.client = client
         var fileDescriptor = fileDescriptor
-        self.handle = smb2_fh_from_file_id(client.context, &fileDescriptor)
+        self.handle = try client.withThreadSafeContext { context in
+            smb2_fh_from_file_id(context, &fileDescriptor)
+        }
     }
 
     // This initializer does not support O_SYMLINK.
@@ -125,7 +130,11 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var fileId: UUID {
-        .init(uuid: (try? smb2_get_file_id(handle.unwrap()).unwrap().pointee) ?? compound_file_id)
+        // The handle is freed together with its context.
+        let id = try? client.withThreadSafeContext { _ in
+            try smb2_get_file_id(handle.unwrap()).unwrap().pointee
+        }
+        return .init(uuid: id ?? compound_file_id)
     }
 
     func close() {
@@ -139,8 +148,10 @@ final class SMB2FileHandle: @unchecked Sendable {
     func fstat() throws -> smb2_stat_64 {
         let handle = try handle.unwrap()
         var st = smb2_stat_64()
-        try client.async_await { context, cbPtr -> Int32 in
-            smb2_fstat_async(context, handle, &st, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { st in
+            _ = try client.async_await { context, cbPtr -> Int32 in
+                smb2_fstat_async(context, handle, st, SMB2Client.generic_handler, cbPtr)
+            }
         }
         return st
     }
@@ -191,20 +202,26 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var maxReadSize: Int {
-        (try? Int(client.withThreadSafeContext(smb2_get_max_read_size))) ?? -1
+        get throws {
+            try Int(client.withThreadSafeContext(smb2_get_max_read_size))
+        }
     }
 
     /// This value allows softer streaming
     var optimizedReadSize: Int {
-        maxReadSize
+        get throws {
+            try maxReadSize
+        }
     }
 
     @discardableResult
     func lseek(offset: Int64, whence: SeekWhence) throws -> Int64 {
         let handle = try handle.unwrap()
-        let result = smb2_lseek(client.context, handle, offset, whence.rawValue, nil)
-        try POSIXError.throwIfError(result, description: client.error)
-        return result
+        return try client.withThreadSafeContext { context in
+            let result = smb2_lseek(context, handle, offset, whence.rawValue, nil)
+            try POSIXError.throwIfError(result, description: client.error)
+            return result
+        }
     }
 
     func read(length: Int = 0) throws -> Data {
@@ -213,7 +230,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let count = length > 0 ? length : optimizedReadSize
+        let count = try length > 0 ? length : optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -231,7 +248,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         )
 
         let handle = try handle.unwrap()
-        let count = length > 0 ? length : optimizedReadSize
+        let count = try length > 0 ? length : optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -245,11 +262,15 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     var maxWriteSize: Int {
-        (try? Int(client.withThreadSafeContext(smb2_get_max_write_size))) ?? -1
+        get throws {
+            try Int(client.withThreadSafeContext(smb2_get_max_write_size))
+        }
     }
 
     var optimizedWriteSize: Int {
-        maxWriteSize
+        get throws {
+            try maxWriteSize
+        }
     }
 
     func write<DataType: DataProtocol>(data: DataType) throws -> Int {
@@ -336,19 +357,19 @@ final class SMB2FileHandle: @unchecked Sendable {
         defer { withExtendedLifetime(args) {} }
         var inputBuffer = [UInt8](args)
         return try inputBuffer.withUnsafeMutableBytes { buf in
-            var req = smb2_ioctl_request(
-                ctl_code: command.rawValue,
-                file_id: fileId.uuid,
-                input_offset: 0, input_count: .init(buf.count),
-                max_input_response: 0,
-                output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
-                max_output_response: 65535,
-                flags: .init(SMB2_0_IOCTL_IS_FSCTL),
-                input: buf.baseAddress
-            )
-            return try client.async_await_pdu(dataHandler: R.init) {
+            try client.async_await_pdu(dataHandler: R.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
-                smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
+                var req = smb2_ioctl_request(
+                    ctl_code: command.rawValue,
+                    file_id: fileId.uuid,
+                    input_offset: 0, input_count: .init(buf.count),
+                    max_input_response: 0,
+                    output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
+                    max_output_response: 65535,
+                    flags: .init(SMB2_0_IOCTL_IS_FSCTL),
+                    input: buf.baseAddress
+                )
+                return smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }.data
         }
     }

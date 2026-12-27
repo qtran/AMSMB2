@@ -9,16 +9,37 @@
 //  Modified 2026-12-16: a process-wide lock around creating and freeing
 //  libsmb2 contexts (see `SMB2Client.contextListLock`).
 //  Modified 2026-12-22: `setAllowsUnsignedGuest`.
+//  Modified 2026-12-28: a request that is given up on takes its context with it
+//  (`destroyContext`), and the context is only read under its lock.
 //
 
 import Foundation
 import SMB2
 
+/// Waits for events on one socket and returns the result of `poll` with the `errno` of that call.
+typealias PollFunction = @Sendable (_ pfd: UnsafeMutablePointer<pollfd>, _ milliseconds: Int32) -> (
+    result: Int32, errno: Int32
+)
+
+/// Outside of `SMB2Client`, whose own `errno` hides the system's.
+private let systemPoll: PollFunction = { pfd, milliseconds in
+    let result = poll(pfd, 1, milliseconds)
+    return (result, errno)
+}
+
 /// Provides synchronous operation on SMB2
+///
+/// libsmb2 keeps pointers into the caller's memory (the callback data, a read buffer) for as long
+/// as a request is pending. So a request is either finished when the call that made it returns, or
+/// the context is destroyed together with it. A client without a context stays without one: every
+/// further operation throws `ENOTCONN`, and nothing is sent.
 final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchecked Sendable {
-    var context: UnsafeMutablePointer<smb2_context>?
+    /// Only to be used while `_context_lock` is held, see `withThreadSafeContext`.
+    private(set) var context: UnsafeMutablePointer<smb2_context>?
     private var _context_lock = NSRecursiveLock()
     var timeout: TimeInterval
+    /// Replaced by tests.
+    var pollSocket: PollFunction = systemPoll
 
     /// libsmb2 keeps every context in one process-wide list (`active_contexts` in init.c) that
     /// `smb2_init_context()` and `smb2_destroy_context()` change without a lock, and its removal
@@ -41,12 +62,20 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
         if isConnected {
             try? self.disconnect()
         }
-        try? withThreadSafeContext { context in
-            self.context = nil
-            Self.contextListLock.lock()
-            defer { Self.contextListLock.unlock() }
-            smb2_destroy_context(context)
-        }
+        destroyContext()
+    }
+
+    /// Closes the socket and frees the context with everything that is still pending. libsmb2 ends
+    /// those requests with `SMB2_STATUS_SHUTDOWN`; `generic_handler` ignores that, as the socket is
+    /// closed by then. Does nothing without a context.
+    private func destroyContext() {
+        _context_lock.lock()
+        defer { _context_lock.unlock() }
+        guard let context else { return }
+        self.context = nil
+        Self.contextListLock.lock()
+        defer { Self.contextListLock.unlock() }
+        smb2_destroy_context(context)
     }
 
     func withThreadSafeContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>) throws -> R)
@@ -56,7 +85,20 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
         defer {
             _context_lock.unlock()
         }
-        return try handler(context.unwrap())
+        guard let context else {
+            throw POSIXError(.ENOTCONN, description: "SMB2 server not connected.")
+        }
+        return try handler(context)
+    }
+
+    /// A value of the context, `nil` without one.
+    private func contextValue<R>(_ handler: (UnsafeMutablePointer<smb2_context>) -> R?) -> R? {
+        try? withThreadSafeContext(handler)
+    }
+
+    /// A text of the context, `nil` without one.
+    private func contextString(_ keyPath: KeyPath<smb2_context, UnsafePointer<CChar>?>) -> String? {
+        contextValue { $0.pointee[keyPath: keyPath].map(String.init(cString:)) }
     }
 
     public var debugDescription: String {
@@ -65,8 +107,8 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
 
     public var customMirror: Mirror {
         var c: [(label: String?, value: Any)] = []
-        if context != nil {
-            c.append((label: "server", value: server!))
+        if let server {
+            c.append((label: "server", value: server))
             c.append((label: "securityMode", value: securityMode))
             c.append((label: "authentication", value: authentication))
             clientGuid.map { c.append((label: "clientGuid", value: $0)) }
@@ -86,7 +128,7 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
 extension SMB2Client {
     var workstation: String {
         get {
-            (context?.pointee.workstation).map(String.init(cString:)) ?? ""
+            contextString(\.workstation) ?? ""
         }
         set {
             try? withThreadSafeContext { context in
@@ -97,7 +139,7 @@ extension SMB2Client {
 
     var domain: String {
         get {
-            (context?.pointee.domain).map(String.init(cString:)) ?? ""
+            contextString(\.domain) ?? ""
         }
         set {
             try? withThreadSafeContext { context in
@@ -108,7 +150,7 @@ extension SMB2Client {
 
     var user: String {
         get {
-            (context?.pointee.user).map(String.init(cString:)) ?? ""
+            contextString(\.user) ?? ""
         }
         set {
             try? withThreadSafeContext { context in
@@ -119,7 +161,7 @@ extension SMB2Client {
 
     var password: String {
         get {
-            (context?.pointee.password).map(String.init(cString:)) ?? ""
+            contextString(\.password) ?? ""
         }
         set {
             try? withThreadSafeContext { context in
@@ -130,7 +172,7 @@ extension SMB2Client {
 
     var securityMode: NegotiateSigning {
         get {
-            (context?.pointee.security_mode).flatMap(NegotiateSigning.init(rawValue:)) ?? []
+            contextValue { NegotiateSigning(rawValue: $0.pointee.security_mode) } ?? []
         }
         set {
             try? withThreadSafeContext { context in
@@ -141,7 +183,7 @@ extension SMB2Client {
 
     var seal: Bool {
         get {
-            context?.pointee.seal ?? 0 != 0
+            contextValue { $0.pointee.seal != 0 } ?? false
         }
         set {
             try? withThreadSafeContext { context in
@@ -158,7 +200,7 @@ extension SMB2Client {
 
     var authentication: Security {
         get {
-            context?.pointee.sec ?? .undefined
+            contextValue { $0.pointee.sec } ?? .undefined
         }
         set {
             try? withThreadSafeContext { context in
@@ -168,33 +210,37 @@ extension SMB2Client {
     }
 
     var clientGuid: UUID? {
-        guard let guid = try? smb2_get_client_guid(context.unwrap()) else {
-            return nil
+        contextValue { context in
+            smb2_get_client_guid(context).map {
+                UUID(uuid: UnsafeRawPointer($0).assumingMemoryBound(to: uuid_t.self).pointee)
+            }
         }
-        let uuid = UnsafeRawPointer(guid).assumingMemoryBound(to: uuid_t.self).pointee
-        return UUID(uuid: uuid)
     }
 
     var server: String? {
-        context?.pointee.server.map(String.init(cString:))
+        contextString(\.server)
     }
 
     var share: String? {
-        context?.pointee.share.map(String.init(cString:))
+        contextString(\.share)
     }
 
     var version: Version {
-        (context?.pointee.dialect).map { Version(rawValue: UInt32($0)) } ?? .any
+        contextValue { Version(rawValue: UInt32($0.pointee.dialect)) } ?? .any
     }
     
     var passthrough: Bool {
         get {
-            var result: Int32 = 0
-            smb2_get_passthrough(context, &result)
-            return result != 0
+            contextValue { context in
+                var result: Int32 = 0
+                smb2_get_passthrough(context, &result)
+                return result != 0
+            } ?? false
         }
         set {
-            smb2_set_passthrough(context, newValue ? 1 : 0)
+            try? withThreadSafeContext { context in
+                smb2_set_passthrough(context, newValue ? 1 : 0)
+            }
         }
     }
 
@@ -203,19 +249,16 @@ extension SMB2Client {
     }
 
     var fileDescriptor: Int32 {
-        do {
-            return try smb2_get_fd(context.unwrap())
-        } catch {
-            return -1
-        }
+        contextValue { smb2_get_fd($0) } ?? -1
     }
 
+    /// The last error text of libsmb2, empty without a context.
     var error: String? {
-        smb2_get_error(context).map(String.init(cString:))
+        contextValue { smb2_get_error($0).map(String.init(cString:)) } ?? ""
     }
     
     var ntError: NTStatus {
-        .init(rawValue: smb2_get_nterror(context))
+        .init(rawValue: contextValue { smb2_get_nterror($0) } ?? 0)
     }
     
     var errno: Int32 {
@@ -223,23 +266,20 @@ extension SMB2Client {
     }
     
     var maximumTransactionSize: Int {
-        (context?.pointee.max_transact_size).map(Int.init) ?? 65535
+        contextValue { Int($0.pointee.max_transact_size) } ?? 65535
     }
 
     func whichEvents() throws -> Int16 {
-        try Int16(truncatingIfNeeded: smb2_which_events(context.unwrap()))
+        try withThreadSafeContext { Int16(truncatingIfNeeded: smb2_which_events($0)) }
     }
 
     func service(revents: Int32) throws {
-        let result = smb2_service(context, revents)
-        if result < 0 {
-            do {
-                Self.contextListLock.lock()
-                defer { Self.contextListLock.unlock() }
-                smb2_destroy_context(context)
+        try withThreadSafeContext { context in
+            let result = smb2_service(context, revents)
+            if result < 0 {
+                destroyContext()
+                try POSIXError.throwIfError(result, description: error)
             }
-            context = nil
-            try POSIXError.throwIfError(result, description: error)
         }
     }
 }
@@ -290,8 +330,11 @@ extension SMB2Client {
         let recvBindData = try srvsvc.pread(offset: 0, length: Int(Int16.max))
         try MSRPC.validateBindData(recvBindData)
 
+        guard let server else {
+            throw POSIXError(.ENOTCONN, description: "SMB2 server not connected.")
+        }
         // NetShareEnum request, Level 1 mean we need share name and remark.
-        _ = try srvsvc.pwrite(data: MSRPC.NetShareEnumAllRequest(serverName: server!), offset: 0)
+        _ = try srvsvc.pwrite(data: MSRPC.NetShareEnumAllRequest(serverName: server), offset: 0)
         let recvData = try srvsvc.pread(offset: 0)
         return try MSRPC.NetShareEnumAllLevel1(data: recvData).shares
     }
@@ -302,16 +345,20 @@ extension SMB2Client {
 extension SMB2Client {
     func stat(_ path: String) throws -> smb2_stat_64 {
         var st = smb2_stat_64()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_stat_async(context, path.canonical, &st, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { st in
+            _ = try async_await { context, cbPtr -> Int32 in
+                smb2_stat_async(context, path.canonical, st, SMB2Client.generic_handler, cbPtr)
+            }
         }
         return st
     }
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
         var st = smb2_statvfs()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_statvfs_async(context, path.canonical, &st, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { st in
+            _ = try async_await { context, cbPtr -> Int32 in
+                smb2_statvfs_async(context, path.canonical, st, SMB2Client.generic_handler, cbPtr)
+            }
         }
         return st
     }
@@ -389,25 +436,41 @@ extension SMB2Client {
         }
     }
 
-    private func wait_for_reply(_ cb: inout CBData) throws {
-        let startDate = Date()
-        while !cb.isFinished {
-            var pfd = pollfd()
-            pfd.fd = fileDescriptor
-            pfd.events = try whichEvents()
+    /// Returns once the request is finished. When it throws, the request is gone together with the
+    /// context: a late reply must not find pointers into memory the caller has left.
+    private func wait_for_reply(_ cb: CBData) throws {
+        do {
+            let startDate = Date()
+            while !cb.isFinished {
+                var pfd = pollfd()
+                pfd.fd = fileDescriptor
+                pfd.events = try whichEvents()
 
-            if pfd.fd < 0 || (poll(&pfd, 1, 1000) < 0 && errno != EAGAIN) {
-                throw POSIXError(.init(errno), description: error)
-            }
-
-            if pfd.revents == 0 {
-                if timeout > 0, Date().timeIntervalSince(startDate) > timeout {
-                    throw POSIXError(.ETIMEDOUT)
+                if pfd.fd < 0 {
+                    throw POSIXError(.init(errno), description: error)
                 }
-                continue
-            }
 
-            try service(revents: Int32(pfd.revents))
+                let polled = pollSocket(&pfd, 1000)
+                if polled.result < 0 {
+                    // Not libsmb2's error text: that one is of an earlier request.
+                    guard polled.errno == EINTR || polled.errno == EAGAIN else {
+                        throw POSIXError(.init(polled.errno))
+                    }
+                    pfd.revents = 0
+                }
+
+                if pfd.revents == 0 {
+                    if timeout > 0, Date().timeIntervalSince(startDate) > timeout {
+                        throw POSIXError(.ETIMEDOUT)
+                    }
+                    continue
+                }
+
+                try service(revents: Int32(pfd.revents))
+            }
+        } catch {
+            destroyContext()
+            throw error
         }
     }
 
@@ -442,7 +505,7 @@ extension SMB2Client {
         throws -> (result: Int32, data: DataType)
     {
         try withThreadSafeContext { context -> (Int32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -452,11 +515,13 @@ extension SMB2Client {
                     dataHandlerError = error
                 }
             }
-            let result = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb)
+            // libsmb2 holds the pointer until the request is finished or its context destroyed.
+            var cbReference = cb
+            try withUnsafeMutablePointer(to: &cbReference) { cbPtr in
+                let result = try handler(context, cbPtr)
+                try POSIXError.throwIfError(result, description: error)
+                try wait_for_reply(cb)
             }
-            try POSIXError.throwIfError(result, description: error)
-            try wait_for_reply(&cb)
             let cbResult = cb.result
 
             try POSIXError.throwIfError(cbResult, description: error)
@@ -480,7 +545,7 @@ extension SMB2Client {
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
-            var cb = CBData()
+            let cb = CBData()
             var resultData: DataType?
             var dataHandlerError: (any Error)?
             cb.dataHandler = { ptr in
@@ -490,11 +555,13 @@ extension SMB2Client {
                     dataHandlerError = error
                 }
             }
-            let pdu = try withUnsafeMutablePointer(to: &cb) { cb in
-                try handler(context, cb).unwrap()
+            // libsmb2 holds the pointer until the request is finished or its context destroyed.
+            var cbReference = cb
+            try withUnsafeMutablePointer(to: &cbReference) { cbPtr in
+                let pdu = try handler(context, cbPtr).unwrap()
+                smb2_queue_pdu(context, pdu)
+                try wait_for_reply(cb)
             }
-            smb2_queue_pdu(context, pdu)
-            try wait_for_reply(&cb)
 
             try POSIXError.throwIfErrorStatus(cb.status)
             if let error = dataHandlerError { throw error }

@@ -7,6 +7,8 @@
 //  All rights reserved.
 //
 //  Modified 2026-12-22: `allowsGuestSession`.
+//  Modified 2026-12-28: a transfer whose connection is lost throws, and folders
+//  are listed from copied entries.
 //
 
 import Foundation
@@ -1020,7 +1022,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 while offset < range.upperBound {
                     // Read optimal read size, or less if less is remaining.
                     let remainingLength = range.upperBound - offset
-                    let optimizedReadSize = file.optimizedReadSize
+                    let optimizedReadSize = try file.optimizedReadSize
                     let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
                     let data = try file.read(length: length)
                     if data.isEmpty {
@@ -1523,9 +1525,8 @@ extension SMB2Manager {
         -> [[URLResourceKey: any Sendable]]
     {
         var contents = [[URLResourceKey: any Sendable]]()
-        let dir = try SMB2Directory(path.canonical, on: client)
-        for ent in dir {
-            let name = String(cString: ent.name)
+        for ent in try client.directoryEntries(path.canonical) {
+            let name = ent.name
             if [".", ".."].contains(name) { continue }
             var result = [URLResourceKey: any Sendable]()
             result[.nameKey] = name
@@ -1610,7 +1611,7 @@ extension SMB2Manager {
         let size = try Int64(fileSource.fstat().smb2_size)
         let sourceKey: IOCtl.RequestResumeKey = try fileSource.fcntl(command: .srvRequestResumeKey)
         // TODO: Get chunk size from server
-        let chunkSize = fileSource.optimizedWriteSize
+        let chunkSize = try fileSource.optimizedWriteSize
         let chunkArray = stride(from: 0, to: UInt64(size), by: chunkSize).map {
             IOCtl.SrvCopyChunk(
                 sourceOffset: $0, targetOffset: $0,
@@ -1692,7 +1693,7 @@ extension SMB2Manager {
             var sent: Int64 = 0
             try file.lseek(offset: range.lowerBound, whence: .set)
             while shouldContinue {
-                let prefCount = Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
+                let prefCount = try Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
                 guard prefCount > 0 else {
                     break
                 }
@@ -1725,7 +1726,7 @@ extension SMB2Manager {
         } else {
             file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
-        let chunkSize = chunkSize > 0 ? chunkSize : file.optimizedWriteSize
+        let chunkSize = try chunkSize > 0 ? chunkSize : file.optimizedWriteSize
         var totalWritten: UInt64 = 0
 
         try stream.withOpenStream {

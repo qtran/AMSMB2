@@ -107,6 +107,17 @@ This fork is AMSMB2 4.0.3 with these changes:
   AMSMB2 4.0.3 uses plus the option `smb2_set_allow_unsigned_guest()`.
   **Important:** a guest session is not protected against tampering. Only set this when a guest login
   is intended, never together with a real password, and set it before connecting.
+- 2026-12-28: A request that ends without its reply (time limit, failed `poll`) now takes the libsmb2
+  context with it. Before, the request stayed pending with pointers into memory the caller had left,
+  and a late reply or the end of the context wrote there. The connection is closed, and every further
+  operation on that client throws `ENOTCONN`; `connectShare` connects anew. Along with it:
+  - `poll` is repeated after `EINTR` and `EAGAIN`; its other errors keep the system's code and no
+    longer carry the text of an earlier server error.
+  - The context is only read under its lock, and folder entries are copied while it is held.
+  - A lost connection ends a read or write with an error; the unknown block size (-1) could end a
+    transfer as if it were complete.
+  - The libsmb2 fork checks the status before it reads the reply of an fstat or a change notification
+    (a crash when the connection was lost while one was pending).
 
 ## License
 
