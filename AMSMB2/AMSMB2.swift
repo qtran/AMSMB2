@@ -9,6 +9,7 @@
 //  Modified 2026-12-22: `allowsGuestSession`.
 //  Modified 2026-12-28: a transfer whose connection is lost throws, and folders
 //  are listed from copied entries.
+//  Modified 2026-12-31: `isGuestSession`.
 //
 
 import Foundation
@@ -66,6 +67,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /// - Important: A guest session is not protected against tampering. Only set this when a guest
     ///   login is intended, never together with a real password.
     open var allowsGuestSession = false
+
+    /// Whether the server took the login as a guest's or an anonymous one, `nil` while no share is
+    /// connected. Read it after `connectShare(name:)` has succeeded: some servers let a login with a
+    /// wrong password in as a guest, and connecting succeeds all the same. It describes the current
+    /// connection; after connecting anew, read it again. Waits while a request is running.
+    ///
+    /// - Important: `false` only says that the server did not flag the session. A server can let a
+    ///   wrong password in without saying so.
+    public var isGuestSession: Bool? {
+        client?.isGuestSession
+    }
 
     override public var debugDescription: String {
         var result = ""

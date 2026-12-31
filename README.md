@@ -118,6 +118,9 @@ This fork is AMSMB2 4.0.3 with these changes:
     transfer as if it were complete.
   - The libsmb2 fork checks the status before it reads the reply of an fstat or a change notification
     (a crash when the connection was lost while one was pending).
+- 2026-12-31: `SMB2Manager.isGuestSession` tells whether the server took the login as a guest's or an
+  anonymous one (`nil` while no share is connected). A server may let a wrong password in as a guest;
+  connecting succeeds then, and nothing said so. How connections are made is unchanged.
 
 ## License
 

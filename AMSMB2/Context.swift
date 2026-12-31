@@ -11,6 +11,7 @@
 //  Modified 2026-12-22: `setAllowsUnsignedGuest`.
 //  Modified 2026-12-28: a request that is given up on takes its context with it
 //  (`destroyContext`), and the context is only read under its lock.
+//  Modified 2026-12-31: `isGuestSession`.
 //
 
 import Foundation
@@ -195,6 +196,16 @@ extension SMB2Client {
     func setAllowsUnsignedGuest(_ allowed: Bool) {
         try? withThreadSafeContext { context in
             smb2_set_allow_unsigned_guest(context, allowed ? 1 : 0)
+        }
+    }
+
+    /// Whether the server flagged the session as guest or anonymous, `nil` while no share is
+    /// connected. While a connection is being established the flag has no meaning yet, so an open
+    /// socket is not enough.
+    var isGuestSession: Bool? {
+        contextValue { context in
+            guard smb2_get_fd(context) != -1, context.pointee.tree_id_top > 0 else { return nil }
+            return context.pointee.is_guest_session != 0
         }
     }
 
