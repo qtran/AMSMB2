@@ -12,6 +12,8 @@
 //  Modified 2026-12-28: a request that is given up on takes its context with it
 //  (`destroyContext`), and the context is only read under its lock.
 //  Modified 2026-12-31: `isGuestSession`.
+//  Modified 2027-01-02: a refused connect names the server's status
+//  (`connectRefusal`).
 //
 
 import Foundation
@@ -39,6 +41,8 @@ final class SMB2Client: CustomDebugStringConvertible, CustomReflectable, @unchec
     private(set) var context: UnsafeMutablePointer<smb2_context>?
     private var _context_lock = NSRecursiveLock()
     var timeout: TimeInterval
+    /// Whether `connect` is running. Only used while `_context_lock` is held.
+    private var isConnecting = false
     /// Replaced by tests.
     var pollSocket: PollFunction = systemPoll
 
@@ -284,11 +288,27 @@ extension SMB2Client {
         try withThreadSafeContext { Int16(truncatingIfNeeded: smb2_which_events($0)) }
     }
 
+    /// The status the server refused a connect with, `nil` without one. libsmb2 closes the socket
+    /// before it reports such a status, so `generic_handler` ignores the callback and the next
+    /// read on the closed socket hides the reason. The status stays in the context. Only for a
+    /// connect: later it may be one of an earlier request.
+    private func connectRefusal(_ context: UnsafeMutablePointer<smb2_context>) -> (any Error)? {
+        guard isConnecting else { return nil }
+        do {
+            try POSIXError.throwIfErrorStatus(NTStatus(rawValue: smb2_get_nterror(context)))
+            return nil
+        } catch {
+            return error
+        }
+    }
+
     func service(revents: Int32) throws {
         try withThreadSafeContext { context in
             let result = smb2_service(context, revents)
             if result < 0 {
+                let refusal = connectRefusal(context)
                 destroyContext()
+                if let refusal { throw refusal }
                 try POSIXError.throwIfError(result, description: error)
             }
         }
@@ -299,10 +319,14 @@ extension SMB2Client {
 
 extension SMB2Client {
     func connect(server: String, share: String, user: String) throws {
-        try async_await { context, cbPtr -> Int32 in
-            smb2_connect_share_async(
-                context, server, share, user, SMB2Client.generic_handler, cbPtr
-            )
+        try withThreadSafeContext { _ in
+            isConnecting = true
+            defer { isConnecting = false }
+            _ = try async_await { context, cbPtr -> Int32 in
+                smb2_connect_share_async(
+                    context, server, share, user, SMB2Client.generic_handler, cbPtr
+                )
+            }
         }
     }
 
@@ -458,6 +482,7 @@ extension SMB2Client {
                 pfd.events = try whichEvents()
 
                 if pfd.fd < 0 {
+                    if let context, let refusal = connectRefusal(context) { throw refusal }
                     throw POSIXError(.init(errno), description: error)
                 }
 
